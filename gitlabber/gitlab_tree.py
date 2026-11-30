@@ -11,6 +11,7 @@ from gitlab.exceptions import GitlabAuthenticationError
 from anytree import Node, RenderTree
 from anytree.exporter import DictExporter, JsonExporter
 from .git import sync_tree
+from .check import CheckResult, check_local_tree
 from .format import PrintFormat
 from .method import CloneMethod
 from .naming import FolderNaming
@@ -321,6 +322,17 @@ class GitlabTree:
             error_msg = f"Failed to sync tree to {dest}: {str(e)}"
             log.error(error_msg, exc_info=True)
             raise GitlabberTreeError(error_msg) from e
+
+    def check_tree(self, dest: str) -> CheckResult:
+        """Compare the local destination directory against the loaded GitLab tree.
+
+        Args:
+            dest: Local destination directory path
+
+        Returns:
+            CheckResult with matched, missing, and orphaned repositories
+        """
+        return check_local_tree(self.root, dest)
 
     def is_empty(self) -> bool:
         """Check if the tree is empty.

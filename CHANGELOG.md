@@ -3,6 +3,12 @@
 <!--next-version-placeholder-->
 ## [Unreleased]
 
+### Added
+- **`--check` CLI flag**: Compare local directory against the remote GitLab tree (read-only) to detect missing local repositories, orphaned local repositories, and empty leftover directories
+- **Git safety inspection for orphaned repositories**: Automatically checks orphaned local repositories for uncommitted changes, unpushed commits (including a detached HEAD), stashed changes, and ignored `.env` files before marking them safe to remove
+- **`--prune` CLI flag**: Interactively remove clean orphaned local repositories and empty leftover directories while automatically skipping repositories with local changes or unpushed commits
+- **Remote-URL matching for `--check`/`--prune`**: Local repositories are matched to GitLab projects by remote URL (case-insensitive), so clones with a different naming strategy or layout are reported as in sync; repositories from other hosts or outside the tree's namespace are skipped and never pruned
+
 ## [2.1.2] - 2026-09-26
 
 ### Security

@@ -156,7 +156,7 @@ Usage
 .. code-block:: bash
 
     usage: gitlabber [-h] [-t token] [-T] [-u url] [--verbose] [-p] [--print-format {json,yaml,tree}] [-n {name,path}] [-m {ssh,http}]
-                    [-a {include,exclude,only}] [-i csv] [-x csv] [-c N] [--api-concurrency N] [-r] [-F] [-d] [-s] [-g term] [-U] [-o options] [--version] [--store-token]
+                    [-a {include,exclude,only}] [-i csv] [-x csv] [-c N] [--api-concurrency N] [-r] [-F] [-d] [-s] [-g term] [-U] [-o options] [--version] [--store-token] [--check] [--prune]
                     [dest]
 
     Gitlabber - clones or pulls entire groups/projects tree from gitlab
@@ -199,6 +199,8 @@ Usage
                             provide additional options as csv for the git command (e.g., --depth=1). See: clone/multi_options https://gitpython.readthedocs.io/en/stable/reference.html#
     --version             print the version
     --store-token         store token securely in OS keyring (requires keyring package)
+    --check               compare local directory against GitLab tree without cloning or pulling
+    --prune               interactively remove clean orphaned local repositories not in GitLab tree (skips repos with uncommitted/unpushed changes)
 
     examples:
 
@@ -239,6 +241,12 @@ Usage
 
         use stored token (no -t flag needed)
         gitlabber -u https://gitlab.com .
+
+        check local directory against GitLab tree (read-only)
+        gitlabber --check -u https://gitlab.com .
+
+        interactively remove clean orphaned local repositories
+        gitlabber --prune -u https://gitlab.com .
 
         **Performance Results:**
         * Sequential (``--api-concurrency 1``): ~96 seconds
@@ -282,7 +290,7 @@ Troubleshooting
   
 Known Limitations
 -----------------
-* Renaming, moving and deleting projects: Gitlabber doesn't maintain local tree state (projects and groups). For that reason is does not rename move or delete local projects when they are modified on the server. When projects are moved or renamed, Gitlabber will clone them again under their new name or location. When deleted, Gitlabber will not delete the local project.
+* Renaming, moving and deleting projects: Gitlabber does not automatically rename, move, or delete local repositories during sync. When projects are moved or renamed on the server, Gitlabber clones them under their new path. Use ``--check`` to detect missing or orphaned local repositories, and ``--prune`` to interactively remove clean orphaned repositories (repositories with uncommitted changes, unpushed commits including a detached HEAD, stashes, or ignored ``.env`` files are automatically skipped). Local repositories are matched by their remote URL, so existing clones are recognized even if they were created with a different ``--naming``, casing, or folder layout. Repositories from other git hosts or outside the tree's GitLab namespace are never pruned.
 * Folder naming strategy: Consecutively running Gitlabber with different values for the ``-n`` parameter will produce undesirable results. Use the same value as previous runs, or simply don't change it from the default (project name).
 * If you're going to clone a large number of projects, observe rate limits `for gitlab.com <https://docs.gitlab.com/ee/user/gitlab_com/index.html#gitlabcom-specific-rate-limits/>`_, and `for on-premise installations <https://docs.gitlab.com/ee/security/rate_limits.html>`_.
 

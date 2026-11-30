@@ -18,6 +18,7 @@ import typer
 from . import __version__ as VERSION
 from .archive import ArchivedResults
 from .auth import TokenAuthProvider
+from .check import print_check_report, prune_orphans
 from .config import GitlabberConfig, GitlabberSettings
 from .format import PrintFormat
 from .gitlab_tree import GitlabTree
@@ -220,6 +221,8 @@ def run_gitlabber(
     git_options: Optional[str],
     fail_fast: bool,
     settings: GitlabberSettings,
+    check: bool = False,
+    prune: bool = False,
 ) -> None:
     """Execute the main gitlabber workflow.
     
@@ -304,6 +307,8 @@ def run_gitlabber(
             "user_projects": user_projects,
             "group_search": group_search,
             "fail_fast": fail_fast,
+            "check": check,
+            "prune": prune,
         },
     )
 
@@ -338,6 +343,21 @@ def run_gitlabber(
     if print_tree_only:
         # In print mode, allow empty trees to be printed (user might want to see empty result)
         tree.print_tree(print_format)
+    elif check or prune:
+        if prune and not check and tree.is_empty():
+            typer.secho(
+                "Refusing to prune: the GitLab tree is empty (check your filters or permissions).",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(1)
+        result = tree.check_tree(dest or ".")
+        print_check_report(result, show_prune_hint=not prune)
+        if prune and check:
+            typer.echo("")
+            typer.echo("Note: --check is read-only; no files were deleted. Run with --prune alone to clean up.")
+        elif prune:
+            prune_orphans(result)
     else:
         # In sync mode, empty tree is an error
         if tree.is_empty():
@@ -506,6 +526,16 @@ def cli(
         "--mirror",
         help="Create bare mirror repositories (for backups, automatically uses fetch)",
     ),
+    check: bool = typer.Option(
+        False,
+        "--check",
+        help="Compare local directory against GitLab tree without cloning or pulling",
+    ),
+    prune: bool = typer.Option(
+        False,
+        "--prune",
+        help="Interactively remove clean orphaned local repositories not in GitLab tree (skips repos with uncommitted/unpushed changes)",
+    ),
 ) -> None:
     """Main CLI command for gitlabber.
     
@@ -578,6 +608,8 @@ def cli(
         git_options=git_options,
         fail_fast=fail_fast,
         settings=settings,
+        check=check,
+        prune=prune,
     )
 
 
