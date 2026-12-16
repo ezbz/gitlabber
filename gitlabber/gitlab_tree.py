@@ -24,6 +24,8 @@ from .exceptions import (
     GitlabberGitError
 )
 from .tree_builder import GitlabTreeBuilder, TreeFilter
+from .rate_limiter import RateLimitedExecutor, RateLimitedHTTPAdapter
+from .url_builder import inject_token, strip_url_credentials
 import logging
 import os
 import yaml
@@ -112,8 +114,11 @@ class GitlabTree:
             api_concurrency = 5
             api_rate_limit = None
         
-        if not url or not token or not method:
-            raise GitlabberAPIError("url, token, and method are required (either via config or individual parameters)")
+        if not method:
+            raise GitlabberAPIError("method is required (either via config or individual parameters)")
+        if not in_file and (not url or not token):
+            raise GitlabberAPIError("url and token are required (either via config or individual parameters)")
+        url = url or ""
         
         self.includes = includes or []
         self.excludes = excludes or []
@@ -124,26 +129,37 @@ class GitlabTree:
         self.auth_provider = auth_provider or TokenAuthProvider(token)
         
         try:
-            self.gitlab = Gitlab(url, private_token=token,
+            # Creating the client makes no request; with -f/--file it is
+            # never used to talk to GitLab.
+            self.gitlab = Gitlab(url or None, private_token=token,
                                ssl_verify=GitlabTree.get_ca_path())
             
             # Configure connection pool size to match api_concurrency
             # This prevents "Connection pool is full" warnings when making concurrent requests
             # Set pool size to api_concurrency * 2 to provide headroom
             pool_size = max(api_concurrency * 2, 10)  # At least 10, or 2x concurrency
+            # Optional client-side rate limit, applied to every HTTP request
+            # (including pagination). Off by default: python-gitlab already
+            # waits and retries when GitLab answers 429.
+            self.rate_limiter = (
+                RateLimitedExecutor(max_requests_per_hour=api_rate_limit)
+                if api_rate_limit else None
+            )
             if hasattr(self.gitlab, 'session'):
-                # Recreate adapters with larger connection pool
-                from requests.adapters import HTTPAdapter
-                # Create new adapters with larger pool size
-                https_adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
-                http_adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
-                # Mount the new adapters
-                self.gitlab.session.mount('https://', https_adapter)
-                self.gitlab.session.mount('http://', http_adapter)
-                log.debug(f"Configured connection pool: pool_maxsize={pool_size}")
+                for prefix in ('https://', 'http://'):
+                    self.gitlab.session.mount(prefix, RateLimitedHTTPAdapter(
+                        self.rate_limiter,
+                        pool_connections=pool_size,
+                        pool_maxsize=pool_size,
+                    ))
+                log.debug(
+                    "Configured connection pool: pool_maxsize=%s, api_rate_limit=%s",
+                    pool_size, api_rate_limit,
+                )
             
-            # Authenticate using the provider
-            self.auth_provider.authenticate(self.gitlab)
+            # Authenticate using the provider (not needed when loading a file)
+            if not in_file:
+                self.auth_provider.authenticate(self.gitlab)
         except GitlabAuthenticationError as e:
             from .exceptions import format_error_with_suggestion
             error_msg, suggestion = format_error_with_suggestion(
@@ -215,7 +231,6 @@ class GitlabTree:
             logger=log,
             error_handler=self.handle_error,
             api_concurrency=getattr(self, 'api_concurrency', 5),
-            api_rate_limit=getattr(self, 'api_rate_limit', None),
         )
 
     def add_projects(self, parent, projects) -> None:
@@ -235,6 +250,7 @@ class GitlabTree:
             if self.in_file:
                 log.debug("Loading tree from file [%s]", self.in_file)
                 self.root = builder.build_from_file(self.in_file)
+                self._restore_token_in_urls()
             elif self.user_projects:
                 log.debug(
                     "Loading user personal projects from gitlab server [%s]", self.url
@@ -249,6 +265,27 @@ class GitlabTree:
         except Exception as e:
             message = f"Failed to load tree: {str(e)}"
             self.handle_error(message, e)
+
+    def _restore_token_in_urls(self) -> None:
+        """Put the token back into HTTP(S) project URLs loaded from a file.
+
+        Printed trees never contain credentials, so a tree exported with
+        ``-p --print-format yaml`` and loaded back with ``-f`` clones over
+        HTTP with the token, as a tree built from GitLab would.
+        """
+        if not self.token or self.hide_token:
+            return
+        for node in self.root.leaves:
+            if getattr(node, "type", None) == "project" and isinstance(getattr(node, "url", None), str):
+                node.url = inject_token(node.url, self.token)
+
+    @staticmethod
+    def _export_attrs(attrs):
+        """Attribute iterator for exports: never print credentials."""
+        return [
+            (key, strip_url_credentials(value) if key == "url" and isinstance(value, str) else value)
+            for key, value in attrs
+        ]
 
     def print_tree(self, format: PrintFormat = PrintFormat.TREE) -> None:
         """Print the tree in specified format.
@@ -289,12 +326,16 @@ class GitlabTree:
 
     def print_tree_yaml(self) -> None:
         """Print tree in YAML format."""
-        dct = DictExporter().export(self.root)
+        dct = DictExporter(attriter=self._export_attrs).export(self.root)
         print(yaml.dump(dct, default_flow_style=False))
 
     def print_tree_json(self) -> None:
         """Print tree in JSON format."""
-        exporter = JsonExporter(indent=2, sort_keys=True)
+        exporter = JsonExporter(
+            dictexporter=DictExporter(attriter=self._export_attrs),
+            indent=2,
+            sort_keys=True,
+        )
         print(exporter.export(self.root))
 
     def sync_tree(self, dest: str) -> None:

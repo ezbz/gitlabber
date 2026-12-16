@@ -247,7 +247,10 @@ def test_hide_token_in_project_url_both_cases(monkeypatch):
         
         expected_url = f"https://gitlab-token:{test_token}@gitlab.com/group/test-project.git"
         assert project_node_visible.url == expected_url
-        mock_log_debug_visible.assert_any_call("Generated URL: %s", expected_url)
+        # The token must never reach the logs
+        mock_log_debug_visible.assert_any_call(
+            "Generated URL: %s", "https://***@gitlab.com/group/test-project.git"
+        )
 
 @mock.patch('gitlabber.gitlab_tree.Gitlab')
 def test_get_projects_404(mock_gitlab: mock.Mock) -> None:
@@ -297,3 +300,68 @@ def test_load_user_tree(mock_gitlab):
     assert len(gl.root.children[0].children) == 2
     assert gl.root.children[0].children[0].name == "project1"
     assert gl.root.children[0].children[1].name == "project2"
+
+def test_load_tree_from_file_needs_no_gitlab(tmp_path):
+    """-f/--file must work offline: no url, no token, no authentication."""
+    from gitlabber.gitlab_tree import GitlabTree
+    auth = mock.Mock()
+    gl = GitlabTree(url=None, token=None, method=CloneMethod.SSH,
+                    in_file=gitlab_util.YAML_TEST_INPUT_FILE, auth_provider=auth)
+    gl.load_tree()
+    auth.authenticate.assert_not_called()
+    gitlab_util.validate_tree(gl.root)
+
+
+def test_gitlab_mode_still_requires_url_and_token():
+    from gitlabber.gitlab_tree import GitlabTree
+    from gitlabber.exceptions import GitlabberAPIError
+    with pytest.raises(GitlabberAPIError):
+        GitlabTree(url="https://gl.example.com", token=None, method=CloneMethod.SSH)
+
+
+@pytest.mark.parametrize("fmt", ["json", "yaml"])
+def test_printed_tree_never_contains_token(monkeypatch, fmt, tmp_path):
+    from gitlabber.format import PrintFormat
+    import json
+    import yaml
+    from gitlabber.gitlab_tree import GitlabTree
+
+    gl = gitlab_util.create_test_gitlab(monkeypatch, hide_token=False, method=CloneMethod.HTTP, token="SECRET")
+    gl.load_tree()
+    project = gl.root.leaves[0]
+    project.url = "http://gitlab-token:SECRET@gitlab.my.com/group/subgroup/project/project.git"
+
+    with output_util.captured_output() as (out, err):
+        gl.print_tree(PrintFormat.JSON if fmt == "json" else PrintFormat.YAML)
+    printed = out.getvalue()
+    assert "SECRET" not in printed
+
+    # Loading the printed tree back puts the token in again for HTTP clones
+    exported = tmp_path / "tree.yaml"
+    data = json.loads(printed) if fmt == "json" else yaml.safe_load(printed)
+    exported.write_text(yaml.dump(data))
+    loaded = GitlabTree(url=None, token="SECRET", method=CloneMethod.HTTP, in_file=str(exported),
+                        auth_provider=mock.Mock())
+    loaded.load_tree()
+    assert loaded.root.leaves[0].url == project.url
+
+    hidden = GitlabTree(url=None, token="SECRET", method=CloneMethod.HTTP, in_file=str(exported),
+                        hide_token=True, auth_provider=mock.Mock())
+    hidden.load_tree()
+    assert "SECRET" not in hidden.root.leaves[0].url
+
+
+def test_rate_limit_is_applied_to_session_adapters():
+    from gitlabber.gitlab_tree import GitlabTree
+    from gitlabber.config import GitlabberConfig
+    from gitlabber.rate_limiter import RateLimitedHTTPAdapter
+
+    config = GitlabberConfig(url="https://gl.example.com", token="t", method=CloneMethod.SSH,
+                             api_rate_limit=500, auth_provider=gitlab_util.TEST_AUTH_PROVIDER)
+    gl = GitlabTree(config=config)
+    adapter = gl.gitlab.session.get_adapter("https://gl.example.com/api/v4/groups")
+    assert isinstance(adapter, RateLimitedHTTPAdapter)
+    assert adapter.rate_limiter.max_requests == 500
+
+    no_limit = GitlabTree(config=config.model_copy(update={"api_rate_limit": None}))
+    assert no_limit.gitlab.session.get_adapter("https://gl.example.com").rate_limiter is None

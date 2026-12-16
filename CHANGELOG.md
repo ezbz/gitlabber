@@ -3,6 +3,27 @@
 <!--next-version-placeholder-->
 ## [Unreleased]
 
+### Fixed
+- Sync now exits with a non-zero status and a summary when any clone/pull fails; failures in worker threads were previously discarded and the run reported success
+- Tree discovery no longer loses projects or subgroups under `--api-concurrency` > 1 (concurrent, unsynchronized tree mutation)
+- Tree discovery uses a single bounded pool of `--api-concurrency` workers instead of nested per-level thread pools, so deep hierarchies no longer spawn thousands of threads
+- Projects shared with a group are no longer listed (and cloned) twice when shared projects are included
+- Two projects that map to the same local folder are no longer synced into it concurrently: the second is skipped with a warning
+- `--group-search` matching a subgroup, and groups reachable only through a subgroup membership, are no longer dropped; such groups are placed under their full path
+- Include/exclude patterns now match groups as documented: excluding a group removes its subtree, including a group keeps its subtree
+- `GITLABBER_API_RATE_LIMIT` is now honored (it was read but never applied)
+- `-f/--file` no longer needs a reachable GitLab, a URL or a token
+- Out-of-range `--api-concurrency` values and invalid `GITLABBER_*` environment values are reported as errors instead of tracebacks
+- Errors (authentication, `--fail-fast`, sync failures) are printed with their suggestion and exit with status 1 instead of a Python traceback
+
+### Security
+- The GitLab token is masked in all log output (including git command lines and tracebacks) and in error messages
+- Trees printed with `-p --print-format yaml/json` no longer contain the token; when such a file is loaded with `-f`, the token is added back to HTTP(S) URLs unless `--hide-token` is set
+- Tracebacks no longer print local variables, which could include the token
+
+### Added
+- `--api-rate-limit N` option (requests per hour). Client-side rate limiting is now off by default (it was 2000/hour, which stalled discovery on medium-size instances) and, when set, counts every HTTP request including pagination
+
 ### Changed
 - Upgraded pinned dependencies to latest: GitPython 3.2.1, python-gitlab 9.0.1, PyYAML 6.0.5, typer 0.29.3, pydantic 2.14.4, pydantic-settings 2.16.4, urllib3 2.8.1
 - Recompiled documentation build dependencies (Sphinx 9.1.1, soupsieve 4.1.5 and others)

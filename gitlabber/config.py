@@ -42,13 +42,13 @@ class GitlabberSettings(BaseSettings):
         default=None, validation_alias=AliasChoices("GITLABBER_EXCLUDE")
     )
     concurrency: Optional[int] = Field(
-        default=None, validation_alias=AliasChoices("GITLABBER_GIT_CONCURRENCY")
+        default=None, ge=1, validation_alias=AliasChoices("GITLABBER_GIT_CONCURRENCY")
     )
     api_concurrency: Optional[int] = Field(
-        default=None, validation_alias=AliasChoices("GITLABBER_API_CONCURRENCY")
+        default=None, ge=1, le=20, validation_alias=AliasChoices("GITLABBER_API_CONCURRENCY")
     )
     api_rate_limit: Optional[int] = Field(
-        default=None, validation_alias=AliasChoices("GITLABBER_API_RATE_LIMIT")
+        default=None, ge=1, validation_alias=AliasChoices("GITLABBER_API_RATE_LIMIT")
     )
 
     @field_validator("includes", "excludes", mode="before")

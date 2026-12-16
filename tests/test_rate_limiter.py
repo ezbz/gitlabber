@@ -213,3 +213,24 @@ class TestRateLimitedExecutor:
             # After cleanup, should have the new request
             assert len(limiter.requests) >= 1
 
+
+
+def test_no_limit_never_records_or_blocks():
+    for value in (None, 0):
+        limiter = RateLimitedExecutor(max_requests_per_hour=value)
+        for _ in range(5000):
+            limiter.acquire()
+        assert limiter.requests == []
+
+
+def test_http_adapter_acquires_before_each_request():
+    from unittest import mock
+    from gitlabber.rate_limiter import RateLimitedHTTPAdapter
+
+    limiter = mock.Mock()
+    adapter = RateLimitedHTTPAdapter(limiter, pool_maxsize=2)
+    with patch("requests.adapters.HTTPAdapter.send", return_value="response") as send:
+        assert adapter.send("request-1") == "response"
+        assert adapter.send("request-2") == "response"
+    assert limiter.acquire.call_count == 2
+    assert send.call_count == 2
