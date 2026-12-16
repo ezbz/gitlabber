@@ -3,6 +3,8 @@
 <!--next-version-placeholder-->
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-16
+
 ### Fixed
 - Sync now exits with a non-zero status and a summary when any clone/pull fails; failures in worker threads were previously discarded and the run reported success
 - Tree discovery no longer loses projects or subgroups under `--api-concurrency` > 1 (concurrent, unsynchronized tree mutation)
