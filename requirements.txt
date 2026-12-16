@@ -1,10 +1,10 @@
 anytree==2.13.0
-GitPython==3.1.62
-python-gitlab==8.5.0
+GitPython==3.2.1
+python-gitlab==9.0.1
 globre==0.1.5
-PyYAML==6.0.3
+PyYAML==6.0.5
 rich==15.0.0
-typer==0.27.2
-pydantic==2.13.5
-pydantic-settings==2.15.0
-urllib3==2.8.0
+typer==0.29.3
+pydantic==2.14.4
+pydantic-settings==2.16.4
+urllib3==2.8.1
