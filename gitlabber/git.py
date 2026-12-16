@@ -9,6 +9,7 @@ from pathlib import Path
 from anytree import Node
 from .progress import ProgressBar
 from .exceptions import GitlabberGitError
+from .url_builder import mask_credentials
 import concurrent.futures
 
 log = logging.getLogger(__name__)
@@ -98,25 +99,27 @@ class GitRepository:
             from .exceptions import format_error_with_suggestion
             error_msg, suggestion = format_error_with_suggestion(
                 error_type,
-                f"Git clone command failed for project '{action.node.name}' "
-                f"from {action.node.url} to {action.path}: {str(e)}",
-                {'url': action.node.url, 'path': action.path}
+                mask_credentials(
+                    f"Git clone command failed for project '{action.node.name}' "
+                    f"from {action.node.url} to {action.path}: {str(e)}"
+                ),
+                {'url': mask_credentials(action.node.url), 'path': action.path}
             )
             log.error(error_msg, exc_info=True)
             raise GitlabberGitError(error_msg, suggestion) from e
         except git.exc.GitError as e:
-            error_msg = (f"Git error cloning project '{action.node.name}' "
-                        f"from {action.node.url}: {str(e)}")
+            error_msg = mask_credentials(f"Git error cloning project '{action.node.name}' "
+                                         f"from {action.node.url}: {str(e)}")
             log.error(error_msg, exc_info=True)
             raise GitlabberGitError(error_msg) from e
         except OSError as e:
-            error_msg = (f"OS error cloning project '{action.node.name}' "
-                        f"to {action.path}: {str(e)}")
+            error_msg = mask_credentials(f"OS error cloning project '{action.node.name}' "
+                                         f"to {action.path}: {str(e)}")
             log.error(error_msg, exc_info=True)
             raise GitlabberGitError(error_msg) from e
         except Exception as e:
-            error_msg = (f"Unexpected error cloning project '{action.node.name}' "
-                        f"from {action.node.url} to {action.path}: {str(e)}")
+            error_msg = mask_credentials(f"Unexpected error cloning project '{action.node.name}' "
+                                         f"from {action.node.url} to {action.path}: {str(e)}")
             log.error(error_msg, exc_info=True)
             raise GitlabberGitError(error_msg) from e
 
@@ -163,8 +166,10 @@ class GitRepository:
             from .exceptions import format_error_with_suggestion
             error_msg, suggestion = format_error_with_suggestion(
                 error_type,
-                f"Git command failed for project '{action.node.name}' "
-                f"at {action.path}: {str(e)}",
+                mask_credentials(
+                    f"Git command failed for project '{action.node.name}' "
+                    f"at {action.path}: {str(e)}"
+                ),
                 {'path': action.path, 'use_fetch': action.use_fetch}
             )
             log.error(error_msg, exc_info=True)
@@ -180,8 +185,8 @@ class GitRepository:
             log.error(error_msg, exc_info=True)
             raise GitlabberGitError(error_msg) from e
         except Exception as e:
-            error_msg = (f"Unexpected error pulling project '{action.node.name}' "
-                        f"at {action.path}: {str(e)}")
+            error_msg = mask_credentials(f"Unexpected error pulling project '{action.node.name}' "
+                                         f"at {action.path}: {str(e)}")
             log.error(error_msg, exc_info=True)
             raise GitlabberGitError(error_msg) from e
 
@@ -260,6 +265,7 @@ class GitActionCollector:
             List of GitAction objects to execute
         """
         actions: list[GitAction] = []
+        self._claimed_paths: dict[str, Node] = {}
         self._collect_from_node(root, actions)
         return actions
 
@@ -278,6 +284,22 @@ class GitActionCollector:
             path_str = str(path)
             
             if child.is_leaf:
+                is_project = getattr(child, 'type', 'project') == 'project'
+                other = self._claimed_paths.get(path_str) if is_project else None
+                if other is not None:
+                    # Two projects (e.g. a shared project and an own project
+                    # with the same name) map to the same folder. Syncing both
+                    # would race in one directory, so keep the first.
+                    log.warning(
+                        "Skipping project [%s] (%s): its destination %s is already used "
+                        "by project [%s] (%s). Use --naming path or exclude one of them.",
+                        child.root_path, mask_credentials(str(getattr(child, 'url', ''))),
+                        path_str,
+                        other.root_path, mask_credentials(str(getattr(other, 'url', ''))),
+                    )
+                    continue
+                if is_project:
+                    self._claimed_paths[path_str] = child
                 # Mirror implies use_fetch (mirrors should always use fetch)
                 effective_use_fetch = self.use_fetch or self.mirror
                 actions.append(GitAction(
@@ -338,11 +360,32 @@ class GitSyncManager:
         )
         actions = collector.collect(root)
 
+        failures: list[tuple[GitAction, BaseException]] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.concurrency) as executor:
-            executor.map(clone_or_pull_project, actions)
+            futures = {
+                executor.submit(clone_or_pull_project, action): action
+                for action in actions
+            }
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    failures.append((futures[future], exc))
         
         elapsed = self.progress_bar.finish_progress()
         log.debug("Syncing projects took [%s]", elapsed)
+
+        if failures:
+            failed = sorted(action.node.root_path for action, _ in failures)
+            shown = ", ".join(failed[:10]) + (f" and {len(failed) - 10} more" if len(failed) > 10 else "")
+            suggestions = {
+                exc.suggestion for _, exc in failures
+                if isinstance(exc, GitlabberGitError) and exc.suggestion
+            }
+            raise GitlabberGitError(
+                f"{len(failures)} of {len(actions)} projects failed to sync: {shown}",
+                "\n".join(sorted(suggestions)) or "Run with --verbose for details on each failure.",
+            )
 
 
 # Backward compatibility functions

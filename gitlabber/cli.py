@@ -14,26 +14,33 @@ import sys
 from typing import Optional
 
 import typer
+from pydantic import ValidationError
 
 from . import __version__ as VERSION
 from .archive import ArchivedResults
 from .auth import TokenAuthProvider
 from .config import GitlabberConfig, GitlabberSettings
+from .exceptions import GitlabberError
 from .format import PrintFormat
 from .gitlab_tree import GitlabTree
 from .method import CloneMethod
 from .naming import FolderNaming
 from .token_storage import TokenStorage, TokenStorageError
+from .url_builder import CredentialMaskingFormatter, mask_credentials
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
+LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+MAX_API_CONCURRENCY = 20
+
+logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+for _handler in logging.root.handlers:
+    _handler.setFormatter(CredentialMaskingFormatter(LOG_FORMAT))
 log = logging.getLogger(__name__)
 
 app = typer.Typer(
     add_completion=False,
     context_settings={"help_option_names": ["-h", "--help"]},
+    # Never print local variables (the token among them) in tracebacks
+    pretty_exceptions_show_locals=False,
 )
 
 
@@ -41,6 +48,30 @@ def _validate_positive_int(value: int) -> int:
     if value <= 0:
         raise typer.BadParameter("Value must be a positive integer")
     return value
+
+
+def _validate_api_concurrency(value: int) -> int:
+    if not 1 <= value <= MAX_API_CONCURRENCY:
+        raise typer.BadParameter(
+            f"Value must be between 1 and {MAX_API_CONCURRENCY}"
+        )
+    return value
+
+
+def _exit_with_error(message: str, suggestion: Optional[str] = None) -> None:
+    """Print an error (and optional suggestion) to stderr and exit with 1."""
+    typer.secho(mask_credentials(message), err=True)
+    if suggestion:
+        typer.secho(f"\n💡 Suggestion: {suggestion}", err=True)
+    raise typer.Exit(1)
+
+
+def _format_validation_error(error: ValidationError) -> str:
+    details = "; ".join(
+        f"{'.'.join(str(part) for part in err.get('loc', ())) or 'value'}: {err.get('msg')}"
+        for err in error.errors()
+    )
+    return f"Invalid configuration: {details}"
 
 
 def _validate_url(value: str) -> str:
@@ -101,11 +132,7 @@ def config_logging(verbose: bool, print_mode: bool) -> None:
     if verbose:
         handler = logging.StreamHandler()
         logging.root.handlers = []
-        handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-            )
-        )
+        handler.setFormatter(CredentialMaskingFormatter(LOG_FORMAT))
         logging.root.addHandler(handler)
         level = logging.ERROR if print_mode else logging.DEBUG
         logging.root.setLevel(level)
@@ -145,9 +172,10 @@ def _require(value: Optional[str], message: str) -> str:
 
 def _resolve_token(
     cli_token: Optional[str],
-    url: str,
+    url: Optional[str],
     settings: GitlabberSettings,
-) -> str:
+    required: bool = True,
+) -> Optional[str]:
     """Resolve token from various sources in priority order.
     
     Priority:
@@ -172,7 +200,7 @@ def _resolve_token(
     
     # 2. Stored token (if available)
     storage = TokenStorage()
-    if storage.is_available():
+    if url and storage.is_available():
         stored = storage.retrieve(url)
         if stored:
             return stored
@@ -181,6 +209,9 @@ def _resolve_token(
     if settings.token:
         return settings.token
     
+    if not required:
+        return None
+
     # 4. Error - no token found
     from .exceptions import format_error_with_suggestion
     error_msg, suggestion = format_error_with_suggestion(
@@ -220,6 +251,7 @@ def run_gitlabber(
     git_options: Optional[str],
     fail_fast: bool,
     settings: GitlabberSettings,
+    api_rate_limit: Optional[int] = None,
 ) -> None:
     """Execute the main gitlabber workflow.
     
@@ -238,6 +270,7 @@ def run_gitlabber(
         file: Optional YAML file to load tree from
         concurrency: Number of concurrent git operations
         api_concurrency: Number of concurrent API calls
+        api_rate_limit: Maximum API requests per hour (None = no limit)
         print_tree_only: If True, only print tree without cloning
         print_format: Format for tree output (JSON, YAML, or TREE)
         naming: Folder naming strategy (NAME or PATH)
@@ -258,13 +291,18 @@ def run_gitlabber(
     Raises:
         typer.Exit: If required parameters are missing or tree is empty
     """
-    url_value = _require(
-        url or settings.url,
-        "Please specify a valid gitlab base url with -u/--url or the GITLAB_URL environment variable.",
-    )
+    # With -f/--file the tree comes from the file: GitLab is not queried, so
+    # url and token are optional (the token is still used for HTTP clones).
+    if file:
+        url_value = url or settings.url or ""
+    else:
+        url_value = _require(
+            url or settings.url,
+            "Please specify a valid gitlab base url with -u/--url or the GITLAB_URL environment variable.",
+        )
     
     # Resolve token with priority: CLI -> Stored -> Env var
-    token_value = _resolve_token(token, url_value, settings)
+    token_value = _resolve_token(token, url_value, settings, required=not file) or ""
     if not print_tree_only and dest is None and not user_projects:
         typer.secho(
             "Please specify a destination for the gitlab tree.",
@@ -282,6 +320,7 @@ def run_gitlabber(
         excludes_value = settings.excludes
     concurrency_value = concurrency or settings.concurrency or 1
     api_concurrency_value = api_concurrency or settings.api_concurrency or 5
+    api_rate_limit_value = api_rate_limit or settings.api_rate_limit
 
     config_logging(verbose, print_tree_only)
 
@@ -308,48 +347,55 @@ def run_gitlabber(
     )
 
     auth_provider = TokenAuthProvider(token_value)
-    config = GitlabberConfig(
-        url=url_value,
-        token=token_value,
-        method=method_value,
-        naming=naming_value,
-        archived=archived.api_value,
-        includes=includes_value,
-        excludes=excludes_value,
-        in_file=file,
-        concurrency=concurrency_value,
-        api_concurrency=api_concurrency_value,
-        recursive=recursive,
-        disable_progress=verbose,
-        include_shared=include_shared,
-        use_fetch=use_fetch,
-        mirror=mirror,
-        hide_token=hide_token,
-        user_projects=user_projects,
-        group_search=group_search,
-        git_options=git_options,
-        auth_provider=auth_provider,
-        fail_fast=fail_fast,
-    )
+    try:
+        config = GitlabberConfig(
+            url=url_value,
+            token=token_value,
+            method=method_value,
+            naming=naming_value,
+            archived=archived.api_value,
+            includes=includes_value,
+            excludes=excludes_value,
+            in_file=file,
+            concurrency=concurrency_value,
+            api_concurrency=api_concurrency_value,
+            api_rate_limit=api_rate_limit_value,
+            recursive=recursive,
+            disable_progress=verbose,
+            include_shared=include_shared,
+            use_fetch=use_fetch,
+            mirror=mirror,
+            hide_token=hide_token,
+            user_projects=user_projects,
+            group_search=group_search,
+            git_options=git_options,
+            auth_provider=auth_provider,
+            fail_fast=fail_fast,
+        )
+    except ValidationError as error:
+        _exit_with_error(_format_validation_error(error))
 
-    tree = GitlabTree(config=config)
-    tree.load_tree()
+    try:
+        tree = GitlabTree(config=config)
+        tree.load_tree()
 
-    if print_tree_only:
-        # In print mode, allow empty trees to be printed (user might want to see empty result)
-        tree.print_tree(print_format)
-    else:
-        # In sync mode, empty tree is an error
-        if tree.is_empty():
-            from .exceptions import format_error_with_suggestion
-            error_msg, suggestion = format_error_with_suggestion(
-                'tree_empty',
-                "The tree is empty - no projects found matching your criteria.",
-                {}
-            )
-            log.critical(error_msg)
-            raise typer.Exit(1)
-        tree.sync_tree(dest or ".")
+        if print_tree_only:
+            # In print mode, allow empty trees to be printed (user might want to see empty result)
+            tree.print_tree(print_format)
+        else:
+            # In sync mode, empty tree is an error
+            if tree.is_empty():
+                from .exceptions import format_error_with_suggestion
+                error_msg, suggestion = format_error_with_suggestion(
+                    'tree_empty',
+                    "The tree is empty - no projects found matching your criteria.",
+                    {}
+                )
+                log.critical(error_msg)
+                raise typer.Exit(1)
+            tree.sync_tree(dest or ".")
+    except GitlabberError as error:
+        _exit_with_error(error.message, error.suggestion)
 
 
 @app.command()
@@ -400,8 +446,15 @@ def cli(
     api_concurrency: Optional[int] = typer.Option(
         None,
         "--api-concurrency",
+        callback=lambda v: _validate_api_concurrency(v) if v is not None else v,
+        help=f"Number of concurrent API calls, 1-{MAX_API_CONCURRENCY} (default: 5)",
+    ),
+    api_rate_limit: Optional[int] = typer.Option(
+        None,
+        "--api-rate-limit",
         callback=lambda v: _validate_positive_int(v) if v is not None else v,
-        help="Number of concurrent API calls (default: 5)",
+        help="Maximum GitLab API requests per hour (default: no limit; "
+             "GitLab's own 429 responses are always retried)",
     ),
     print_tree_only: bool = typer.Option(
         False,
@@ -519,7 +572,10 @@ def cli(
         typer.echo(VERSION)
         sys.exit(0)
     
-    settings = GitlabberSettings()
+    try:
+        settings = GitlabberSettings()
+    except ValidationError as error:
+        _exit_with_error(_format_validation_error(error))
     
     # Handle token storage
     if store_token:
@@ -562,6 +618,7 @@ def cli(
         file=file,
         concurrency=concurrency,
         api_concurrency=api_concurrency,
+        api_rate_limit=api_rate_limit,
         print_tree_only=print_tree_only,
         print_format=print_format,
         naming=naming,

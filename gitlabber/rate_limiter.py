@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
+from typing import Optional
+
+from requests.adapters import HTTPAdapter
+
+log = logging.getLogger(__name__)
 
 
 class RateLimitedExecutor:
@@ -20,13 +26,15 @@ class RateLimitedExecutor:
         >>> # Make API call
     """
 
-    def __init__(self, max_requests_per_hour: int = 2000):
+    def __init__(self, max_requests_per_hour: Optional[int] = 2000):
         """Initialize the rate limiter.
         
         Args:
-            max_requests_per_hour: Maximum number of requests allowed per hour
+            max_requests_per_hour: Maximum number of requests allowed per hour.
+                None or 0 disables limiting (acquire() never blocks).
         """
         self.max_requests = max_requests_per_hour
+        self._warned = False
         self.requests: list[float] = []
         self.lock = threading.Lock()
         self.window_seconds = 3600  # 1 hour
@@ -41,6 +49,8 @@ class RateLimitedExecutor:
         
         Thread-safe: Multiple threads can call this concurrently.
         """
+        if not self.max_requests:
+            return
         with self.lock:
             now = self._time_func()
             
@@ -56,6 +66,14 @@ class RateLimitedExecutor:
                 wait_time = self.window_seconds - (now - oldest_request)
                 
                 if wait_time > 0:
+                    if not self._warned:
+                        self._warned = True
+                        log.warning(
+                            "API rate limit of %d requests/hour reached; waiting up to %.0fs "
+                            "before the next request (adjust with --api-rate-limit)",
+                            self.max_requests,
+                            wait_time,
+                        )
                     # Release lock while waiting to allow other threads to proceed
                     # when their requests expire
                     self.lock.release()
@@ -75,6 +93,8 @@ class RateLimitedExecutor:
             
             # Record this request
             self.requests.append(now)
+            if len(self.requests) < self.max_requests:
+                self._warned = False
 
     def __call__(self, func):
         """Decorator for rate-limited API calls.
@@ -90,3 +110,20 @@ class RateLimitedExecutor:
             return func(*args, **kwargs)
         return wrapper
 
+
+
+class RateLimitedHTTPAdapter(HTTPAdapter):
+    """requests adapter that acquires the rate limiter before every request.
+
+    Mounting it on the GitLab session counts every HTTP request, including
+    the extra pages fetched by paginated list calls.
+    """
+
+    def __init__(self, rate_limiter: Optional[RateLimitedExecutor] = None, **kwargs):
+        self.rate_limiter = rate_limiter
+        super().__init__(**kwargs)
+
+    def send(self, request, *args, **kwargs):
+        if self.rate_limiter is not None:
+            self.rate_limiter.acquire()
+        return super().send(request, *args, **kwargs)

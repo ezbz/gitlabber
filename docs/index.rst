@@ -187,7 +187,8 @@ Usage
                             comma delimited list of glob patterns of paths to projects or groups to exclude from clone/pull
     -c N, --concurrency N
                             number of concurrent git operations (default: 1)
-    --api-concurrency N    number of concurrent API calls for tree building (default: 5)
+    --api-concurrency N    number of concurrent API calls for tree building, 1-20 (default: 5)
+    --api-rate-limit N     maximum GitLab API requests per hour (default: no limit; GitLab 429 responses are always retried)
     -r, --recursive       clone/pull git submodules recursively
     -F, --use-fetch       use git fetch instead of pull for updates (normal repositories with working tree)
     --mirror              create bare mirror repositories (for backups, automatically uses fetch)

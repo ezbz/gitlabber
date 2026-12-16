@@ -497,3 +497,81 @@ def test_all_flag_combinations_pull_behavior():
                 else:
                     mock_git_repo.Repo.return_value.remotes.origin.pull.assert_called_once()
                     mock_git_repo.Repo.return_value.remotes.origin.fetch.assert_not_called()
+
+def _two_project_tree():
+    root = Node("", root_path="", type="root")
+    g = Node("group", parent=root, root_path="/group", type="group")
+    Node("ok", parent=g, root_path="/group/ok", type="project", url="git@x:ok.git")
+    Node("bad", parent=g, root_path="/group/bad", type="project", url="git@x:bad.git")
+    return root
+
+
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_sync_raises_when_a_project_fails(tmp_path, concurrency):
+    """Failures in worker threads must not be swallowed."""
+    attempted = []
+
+    def fake_clone_or_pull(action):
+        attempted.append(action.node.name)
+        if action.node.name == "bad":
+            raise GitlabberGitError("clone failed", "check access")
+
+    with mock.patch("gitlabber.git.clone_or_pull_project", side_effect=fake_clone_or_pull):
+        with pytest.raises(GitlabberGitError) as excinfo:
+            git.sync_tree(_two_project_tree(), str(tmp_path), concurrency=concurrency, disable_progress=True)
+
+    # Every project is still attempted, then the failure is reported
+    assert sorted(attempted) == ["bad", "ok"]
+    assert "1 of 2 projects failed to sync: /group/bad" in excinfo.value.message
+    assert excinfo.value.suggestion == "check access"
+
+
+def test_sync_succeeds_when_all_projects_succeed(tmp_path):
+    with mock.patch("gitlabber.git.clone_or_pull_project"):
+        git.sync_tree(_two_project_tree(), str(tmp_path), concurrency=2, disable_progress=True)
+
+
+def test_collector_skips_projects_with_the_same_destination(tmp_path):
+    root = Node("", root_path="", type="root")
+    g = Node("team", parent=root, root_path="/team", type="group")
+    Node("api", parent=g, root_path="/team/api", type="project", url="git@x:team/api.git")
+    Node("api", parent=g, root_path="/team/api", type="project", url="git@x:other/api.git")
+    Node("web", parent=g, root_path="/team/web", type="project", url="git@x:team/web.git")
+
+    with mock.patch("gitlabber.git.log.warning") as warning:
+        actions = git.get_git_actions(root, str(tmp_path), False, False, False, False)
+
+    assert [a.node.url for a in actions] == ["git@x:team/api.git", "git@x:team/web.git"]
+    warning.assert_called_once()
+
+
+def test_collector_keeps_project_next_to_empty_group_of_same_name(tmp_path):
+    root = Node("", root_path="", type="root")
+    Node("api", parent=root, root_path="/api", type="group", url="https://x/api")
+    Node("api", parent=root, root_path="/api", type="project", url="git@x:api.git")
+
+    actions = git.get_git_actions(root, str(tmp_path), False, False, False, False)
+
+    assert [a.node.type for a in actions] == ["group", "project"]
+
+
+@mock.patch('gitlabber.git.git')
+@mock.patch('gitlabber.git.is_git_repo')
+def test_clone_error_does_not_leak_token(mock_is_git_repo, mock_git):
+    mock_git_repo = MockGitRepo.create_mock_repo(is_git_repo=False)
+    mock_git_repo.exc = gitpython.exc
+    mock.patch('gitlabber.git.git', mock_git_repo).start()
+    mock_is_git_repo.return_value = False
+    url = "https://gitlab-token:glpat-SECRET@gitlab.example.com/g/p.git"
+    mock_git_repo.Repo.clone_from.side_effect = gitpython.exc.GitCommandError(
+        ['git', 'clone', '-v', '--', url, '/tmp/p'], 128, b"fatal: could not read Username"
+    )
+    action = GitAction(Node(type="project", name="p", url=url), "/tmp/p")
+
+    with mock.patch("gitlabber.git.log.error") as log_error:
+        with pytest.raises(GitlabberGitError) as excinfo:
+            git.clone_or_pull_project(action)
+
+    assert "glpat-SECRET" not in str(excinfo.value)
+    assert "https://***@gitlab.example.com/g/p.git" in excinfo.value.message
+    assert "glpat-SECRET" not in log_error.call_args[0][0]
