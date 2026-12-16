@@ -3,6 +3,10 @@
 <!--next-version-placeholder-->
 ## [Unreleased]
 
+### Changed
+- Upgraded pinned dependencies to latest: GitPython 3.2.1, python-gitlab 9.0.1, PyYAML 6.0.5, typer 0.29.3, pydantic 2.14.4, pydantic-settings 2.16.4, urllib3 2.8.1
+- Recompiled documentation build dependencies (Sphinx 9.1.1, soupsieve 4.1.5 and others)
+
 ## [2.1.2] - 2026-09-26
 
 ### Security
