@@ -168,7 +168,7 @@ Usage
     -h, --help            show this help message and exit
     -t token, --token token
                             gitlab personal access token https://docs.gitlab.com/ee/user/profile/personal_access_tokens.html
-    -T, --hide-token      use an inline URL token (avoids storing the gitlab personal access token in the .git/config)
+    -T, --hide-token      don't embed the token in clone URLs or .git/config (git uses its credential helper or SSH instead)
     -u url, --url url     base gitlab url (e.g.: 'http://gitlab.mycompany.com')
     --verbose             print more verbose output
     -p, --print           print the tree without cloning
