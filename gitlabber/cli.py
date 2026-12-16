@@ -369,7 +369,7 @@ def cli(
         False,
         "-T",
         "--hide-token",
-        help="Use inline URL token (avoids storing the token in .git/config)",
+        help="Don't embed the token in clone URLs or .git/config (git uses its credential helper or SSH instead)",
     ),
     url: Optional[str] = typer.Option(
         None,
